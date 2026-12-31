@@ -14,9 +14,9 @@ amr_aruco_tracker_node.py
     - 이미지 인코딩: JPEG 품질 95 (원본 픽셀 Crop, 추가 Crop 없음)
 
 실행 예시:
-    # 방법 1 (권장 — 각반 노드와 함께 launch 파일로 네임스페이스 일괄 지정)
-    ros2 launch ant_detection marker.launch.py robot:=robot4
-    ros2 launch ant_detection marker.launch.py robot:=robot5
+    # 방법 1 (권장 — launch 파일로 네임스페이스·파라미터 일괄 지정)
+    ros2 launch ant_detection aruco_tracker.launch.py robot:=robot4
+    ros2 launch ant_detection aruco_tracker.launch.py robot:=robot5
 
     # 방법 2 (ROS 2 표준 네임스페이스 리매핑 지정)
     ros2 run ant_detection amr_aruco_tracker_node --ros-args -r __ns:=/robot5
@@ -26,15 +26,19 @@ amr_aruco_tracker_node.py
 ================================================================================
 """
 
+import signal
+import threading
 import time
 
 import rclpy
+import rclpy.signals
+from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 
 from ant_interfaces.msg import ArucoResult, ArucoShotArray
 
-from .aruco_evaluator import ArucoRoiEvaluator
+from ant_detection.aruco_evaluator import ArucoRoiEvaluator
 
 # 사람이 읽기 쉬운 상태 이름 매핑 (로그 출력용)
 STATUS_NAME_MAP = {
@@ -171,16 +175,21 @@ class AmrArucoTrackerNode(Node):
 
 def main(args=None) -> None:
     """ROS 2 노드 진입점"""
-    rclpy.init(args=args)
-    node = AmrArucoTrackerNode()
+    rclpy.init(args=args, signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
+    stop = threading.Event()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: stop.set())
+    node = None
     try:
-        rclpy.spin(node)
-    except KeyboardInterrupt:
-        pass
+        node = AmrArucoTrackerNode()
+        executor = SingleThreadedExecutor()
+        executor.add_node(node)
+        while not stop.is_set():
+            executor.spin_once(timeout_sec=0.1)
     finally:
-        node.destroy_node()
-        if rclpy.ok():
-            rclpy.shutdown()
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
 
 
 if __name__ == "__main__":

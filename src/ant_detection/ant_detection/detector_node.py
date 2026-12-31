@@ -86,11 +86,14 @@ class GaiterDetectorNode(Node):
 
         with self.lock:
             was_active = self.active
+            was_pose = self.use_pose
             new_session = session != self.session
             self.active = active or bool(self.p['always_active'])
             self.session = session
             self.use_pose = use_pose
             self.region = region
+            now_active = self.active
+            now_pose = self.use_pose
             if not self.active or (new_session and not was_active):
                 self.k = None
 
@@ -99,6 +102,19 @@ class GaiterDetectorNode(Node):
                 self.latest = None
 
         self._set_camera_subs(self.active)
+
+        if (was_active, was_pose) != (now_active, now_pose):
+            if not was_active and now_active:
+                if now_pose:
+                    self.get_logger().info('YOLO Pose 시작 | 각반 YOLO 시작 (사람·발목 탐색)')
+                else:
+                    self.get_logger().info('각반 YOLO 시작 (Pose 미사용)')
+            elif was_active and not now_active:
+                self.get_logger().info('각반 YOLO 종료 (카메라 구독 해제 · 대기)')
+            elif now_active and was_pose and not now_pose:
+                self.get_logger().info('YOLO Pose 종료 -> 각반 YOLO 단독 추종/촬영')
+            elif now_active and not was_pose and now_pose:
+                self.get_logger().info('YOLO Pose 재시작 (다음 대상 탐색)')
 
     # ------------------------------------------------ 카메라 입력
     def on_info(self, m: CameraInfo):
