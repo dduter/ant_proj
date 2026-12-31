@@ -24,8 +24,8 @@ LATCHED = QoSProfile(
 # 3-2 추종·정지·촬영 판단 기본 파라미터 (실제 구동 시 config/params.yaml 이 덮어쓴다)
 FOLLOW_DEFAULTS = dict(
     # 플로우차트에 적힌 값
-    follow_stop_px=48.0,        # 각반 높이(최근 3장 평균)가 48 px 이상이면 충분히 가까운 것으로 보고 멈춘다
-    follow_slow_px=40.0,        # 40 px 이상이면 천천히 간다. 여기서 3초 동안 더 안 커지면 그 자리에서 멈춘다
+    follow_stop_px=85.0,        # 각반 높이(최근 3장 평균)가 85 px 이상(약 1.4 m)이면 충분히 가까운 것으로 보고 멈춘다
+    follow_slow_px=62.0,        # 62 px 이상(약 1.9 m)이면 천천히 간다. 여기서 3초 동안 더 안 커지면 그 자리에서 멈춘다
     follow_max_vel=0.15,        # 평소 전진 속도이자 전진 상한 (m/s). 후진은 하지 않는다
     follow_slow_vel=0.05,       # 가까워졌을 때의 느린 전진 속도 (m/s)
     follow_settle_s=0.5,        # 멈춘 뒤 카메라 흔들림이 가라앉을 때까지 기다렸다가 촬영한다 (초)

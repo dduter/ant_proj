@@ -11,6 +11,8 @@
 | `ant_detection/ant_detection/follower_node.py` | **3-2 추종·촬영 노드** (`gaiter_follower_node`): `follow_and_verify` 액션, 20 Hz `cmd_vel_nav`, 5장 `aruco/shots` 발행 |
 | `ant_detection/ant_detection/detectors.py` | 발목 영역 추출(`AnkleFinder`) 및 각반 검출기(`GaiterDetector`: YOLO / HSV / LAB) |
 | `ant_detection/ant_detection/follower.py` | 추종·재탐색·정지·촬영 판단 상태기계(`Follower`) |
+| `ant_detection/ant_detection/amr_aruco_tracker_node.py` | **ArUco 판독 노드** (`amr_aruco_tracker_node`, 장태원): `aruco/shots` 수신 → ArUco ID 판독 → `aruco/result` 1회 응답 |
+| `ant_detection/ant_detection/aruco_evaluator.py` | ArUco 판독·판정 로직(`ArucoRoiEvaluator`, ROS 비의존, 장태원) |
 | `ant_detection/ant_detection/geometry.py`, `defaults.py` | 640 정규화·원본 픽셀 크롭·방위각 계산 및 공통 QoS·기본 파라미터 |
 | `ant_detection/config/params.yaml` | 조정 값 (플로우차트 값 / 숫자가 없어 정한 값으로 구분) |
 | `ant_detection/weights/` | Pose(`ant_pose_11n.pt`) · 각반 YOLO(`ant_gaiter_11n.pt`) 가중치 |
@@ -55,5 +57,5 @@ ros2 launch ant_detection marker.launch.py robot:=robot4
 1. 흰 판을 붙인 각반이 한 박스로 잡히는지, ROI 20% 안에 마커가 다 들어오는지
 2. 1.0, 1.2, 1.5, 1.9 m 에서의 박스 높이 -> `follow_stop_px`, `follow_slow_px`
    - 12-31 bag 라벨 측정(640 기준, 장면별 가장 큰 각반 중앙값): 1.0 m 140 · 1.2 m 107 · 1.5 m 75 · 1.9 m 62 · 3.0 m 38 px (높이×거리 ≈ 115).
-     지금 값 48/40 px 는 약 2.4/2.9 m 에서 정지/감속한다(1 m 아님). **태원님 판독 거리 확인 뒤 정한다** (1 m 정지면 약 120~140 / 75 px).
+     ArUco 판독 거리에 맞춰 1.2~1.5 m 사이 정지로 정했다: 정지 85 px(약 1.4 m) / 감속 62 px(약 1.9 m). 실물에서 정지 위치를 다시 잰다.
 3. 노드 하나로 영상 10 Hz(실측 9~10) 를 빠짐없이 받는지

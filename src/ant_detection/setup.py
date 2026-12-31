@@ -21,6 +21,7 @@ setup(
         'console_scripts': [
             'detector_node = ant_detection.detector_node:main',
             'follower_node = ant_detection.follower_node:main',
+            'amr_aruco_tracker_node = ant_detection.amr_aruco_tracker_node:main',
         ],
     },
 )

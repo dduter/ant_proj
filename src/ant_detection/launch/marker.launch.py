@@ -1,12 +1,14 @@
-# 파일 역할: 로봇 1대의 검출 노드(3-1)와 추종·촬영 노드(3-2)를 같은 네임스페이스 아래에서 함께 실행하는 런치 파일.
-"""로봇 한 대의 gaiter_detector_node(3-1)와 gaiter_follower_node(3-2)를 켠다.
+# 파일 역할: 로봇 1대의 검출 노드(3-1), 추종·촬영 노드(3-2), ArUco 판독 노드를 같은 네임스페이스 아래에서 함께 실행하는 런치 파일.
+"""로봇 한 대의 gaiter_detector_node(3-1), gaiter_follower_node(3-2), amr_aruco_tracker_node(ArUco 판독)를 켠다.
   ros2 launch ant_detection marker.launch.py robot:=robot4
+  ArUco 노드 없이: ros2 launch ant_detection marker.launch.py robot:=robot4 aruco:=false
 """
 import os
 from pathlib import Path
 
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -24,6 +26,7 @@ def generate_launch_description():
         DeclareLaunchArgument('pose_weights', default_value=PathJoinSubstitution([pkg_share, 'weights', 'ant_pose_11n.pt'])),
         DeclareLaunchArgument('yolo_weights', default_value=PathJoinSubstitution([pkg_share, 'weights', 'ant_gaiter_11n.pt'])),
         DeclareLaunchArgument('python', default_value=str(VENV) if VENV.exists() else ''),
+        DeclareLaunchArgument('aruco', default_value='true'),  # false 면 ArUco 판독 노드를 켜지 않는다
 
         # [노드 1: 플로우차트 3-1] 발목 영역 추출 + 각반 검출 -> band_candidates 발행
         Node(
@@ -48,5 +51,16 @@ def generate_launch_description():
             prefix=cfg('python'),
             output='screen',
             parameters=[cfg('params')],
+        ),
+
+        # [노드 3: ArUco 판독, 장태원] aruco/shots 를 받아 판독 결과를 aruco/result 로 돌려준다
+        Node(
+            package='ant_detection',
+            executable='amr_aruco_tracker_node',
+            name='amr_aruco_tracker_node',
+            namespace=cfg('robot'),
+            output='screen',
+            parameters=[{'robot_ns': cfg('robot')}],
+            condition=IfCondition(cfg('aruco')),
         ),
     ])
