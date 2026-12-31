@@ -24,12 +24,13 @@ from rclpy.duration import Duration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import CompressedImage
+from sensor_msgs.msg import CompressedImage, LaserScan
 from std_msgs.msg import Int32MultiArray
+from tf2_msgs.msg import TFMessage
 
 from .defaults import CAPTURE_DEFAULTS, DETECTOR_REQ_TOPIC, FOLLOW_DEFAULTS, LATCHED, RATE_HZ, RELIABLE, SIZE, STREAM
 from .follower import ARRIVED, CANCELED, Follower
-from .geometry import Det, crop_original, square_meta
+from .geometry import Det, box_dist, crop_original, match_box_lidar_dist, project_scan_to_base, square_meta, tf_matrix
 
 RAW_BUF_QOS = QoSProfile(depth=5, reliability=ReliabilityPolicy.BEST_EFFORT)
 
@@ -50,10 +51,17 @@ class GaiterFollowerNode(Node):
         self.session = 0
         self.goal = None
         self.mission_id = ''
+        # 판독 노드에 보내는 mission_id 뒤에 호출 순번을 붙여, 같은 mission_id 재호출 때 앞 호출의 늦은 판독 답을 거른다.
+        self.shot_mission_id = ''
         self.shots = []
         self.n_log = 0
         self.odom = None
         self.odom_sub = None
+        self.scan_sub = None
+        self.scan_pts = None
+        self._static_tf = {}
+        self._scan_tf_cache = {}
+        self._warned_scan_tf = set()
         self.raw_sub = None
         self.raw_frames = deque(maxlen=25)
         self._last_req = None
@@ -64,6 +72,9 @@ class GaiterFollowerNode(Node):
 
         self.create_subscription(BandCandidateArray, 'band_candidates', self.on_bands, RELIABLE)
         self.create_subscription(ArucoResult, 'aruco/result', self.on_result, RELIABLE)
+        self.create_subscription(TFMessage, 'tf_static', self.on_tf_static, LATCHED)
+        if self.get_namespace().strip('/'):
+            self.create_subscription(TFMessage, '/tf_static', self.on_tf_static, LATCHED)
 
         self.timer = self.create_timer(1.0 / RATE_HZ, self.on_timer, autostart=False)
         self.server = ActionServer(
@@ -104,14 +115,17 @@ class GaiterFollowerNode(Node):
         with self.lock:
             self.session += 1
             self.mission_id = handle.request.mission_id
+            self.shot_mission_id = f'{self.mission_id}#{self.session}'
             self.shots = []
             self.n_log = 0
             self.raw_frames.clear()
-            self.f.start(time.monotonic(), handle.request.marker_id)
+            self.f.start(time.monotonic(), handle.request.marker_id, self.mission_id)
         if self.raw_sub is None:
             self.raw_sub = self.create_subscription(
                 CompressedImage, 'oakd/rgb/image_raw/compressed', self.on_raw_image, RAW_BUF_QOS
             )
+        self._set_odom(True)
+        self._set_scan(True)
         self._sync_detector(force=True)
         self.timer.reset()
         self.get_logger().info(f'시작: mission={self.mission_id}, 호출자 {handle.request.marker_id}번')
@@ -125,14 +139,17 @@ class GaiterFollowerNode(Node):
                 return
             now = time.monotonic()
             with self.lock:
-                v, w = self.f.tick(now, self._yaw(now))
-                active, odom_on, reason = self.f.active, self.f.wants_odom, self.f.reason
+                v, w = self.f.tick(now, self._pose(now))
+                active, odom_on, scan_on, reason = (
+                    self.f.active, self.f.wants_odom, self.f.wants_scan, self.f.reason
+                )
                 logs, self.n_log = self.f.log[self.n_log:], len(self.f.log)
             for _, a, b, why in logs:
                 self.get_logger().info(f'{a} -> {b} ({why})')
             if active:
                 self._send(v, w)
                 self._set_odom(odom_on)
+                self._set_scan(scan_on)
                 self._sync_detector()
             else:
                 self._end(reason)
@@ -155,6 +172,7 @@ class GaiterFollowerNode(Node):
             if i < 2:
                 time.sleep(0.02)
         self._set_odom(False)
+        self._set_scan(False)
         if self.raw_sub is not None:
             self.destroy_subscription(self.raw_sub)
             self.raw_sub = None
@@ -186,13 +204,117 @@ class GaiterFollowerNode(Node):
             self.odom_sub, self.odom = None, None
 
     def on_odom(self, m: Odometry):
-        q = m.pose.pose.orientation
+        q, p = m.pose.pose.orientation, m.pose.pose.position
         yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
-        if math.isfinite(yaw):
-            self.odom = (time.monotonic(), yaw)
+        if all(math.isfinite(v) for v in (p.x, p.y, yaw)):
+            self.odom = (time.monotonic(), (p.x, p.y, yaw))
 
-    def _yaw(self, now: float):
+    def _pose(self, now: float):
+        """최근 odom (x, y, yaw). unseen_s 넘게 안 왔으면 None."""
         return self.odom[1] if self.odom is not None and now - self.odom[0] <= self.p['unseen_s'] else None
+
+    # ------------------------------------------------ 2D 라이다(scan) 한시 구독 · TF 정면 보정 · 각반 거리 매칭
+    # 거리 측정(둘러보기 바닥 좌표 + 1.3m 감속 / 1.0~1.2m 정지 + 1.5m 초과 뒷사람 촬영 제외)은
+    # 터틀봇4 2D 라이다 토픽(config/params.yaml 의 scan_topic: 'scan' -> /robot4/scan)을 사용한다.
+    # 레이저는 박스 좌우 폭 + 약 1° 안만 보고, 박스 높이로 어림한 거리와 크게 다르면 버린다(박스 어림 거리로 대체).
+    def _set_scan(self, on: bool):
+        if on and self.scan_sub is None:
+            self.scan_sub = self.create_subscription(
+                LaserScan, str(self.p['scan_topic']), self.on_scan, STREAM
+            )
+        elif not on and self.scan_sub is not None:
+            self.destroy_subscription(self.scan_sub)
+            with self.lock:
+                self.scan_pts = None
+            self.scan_sub = None
+
+    def _norm_frame(self, fid: str) -> str:
+        s = (fid or '').strip().lstrip('/')
+        ns = self.get_namespace().strip('/')
+        if ns and s.startswith(ns + '/'):
+            s = s[len(ns) + 1:]
+        return s
+
+    def on_tf_static(self, m: TFMessage):
+        with self.lock:
+            for t in m.transforms:
+                parent = self._norm_frame(t.header.frame_id)
+                child = self._norm_frame(t.child_frame_id)
+                if not parent or not child:
+                    continue
+                tr, q = t.transform.translation, t.transform.rotation
+                self._static_tf[child] = (
+                    parent,
+                    tf_matrix(tr.x, tr.y, tr.z, q.x, q.y, q.z, q.w),
+                )
+            self._scan_tf_cache.clear()
+
+    def _get_scan_tf2d(self, frame_id: str) -> tuple:
+        """scan 프레임에서 base_link 로의 평면 변환 계수 (tx, ty, r00, r01, r10, r11)을 조회한다."""
+        child = self._norm_frame(frame_id)
+        if child in ('', 'base_link', 'base_footprint'):
+            return (0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
+        cached = self._scan_tf_cache.get(child)
+        if cached is not None:
+            return cached
+        cur = child
+        mat = np.eye(4, dtype=np.float64)
+        for _ in range(16):
+            if cur in ('base_link', 'base_footprint'):
+                tf2d = (
+                    float(mat[0, 3]), float(mat[1, 3]),
+                    float(mat[0, 0]), float(mat[0, 1]),
+                    float(mat[1, 0]), float(mat[1, 1]),
+                )
+                self._scan_tf_cache[child] = tf2d
+                return tf2d
+            step = self._static_tf.get(cur)
+            if step is None:
+                break
+            parent, p_mat = step
+            mat = p_mat @ mat
+            cur = parent
+        yaw = float(self.p['scan_yaw_offset_rad'])
+        if child not in self._warned_scan_tf:
+            self._warned_scan_tf.add(child)
+            self.get_logger().info(
+                f'tf_static 미수신 상태라 scan_yaw_offset_rad={yaw:.4f} rad 폴백을 사용합니다 (frame={child})'
+            )
+        c, s = math.cos(yaw), math.sin(yaw)
+        return (0.0, 0.0, c, -s, s, c)
+
+    def on_scan(self, m: LaserScan):
+        now = time.monotonic()
+        with self.lock:
+            tf2d = self._get_scan_tf2d(m.header.frame_id)
+        bearings, dists = project_scan_to_base(
+            m.ranges, m.angle_min, m.angle_increment, m.range_min, m.range_max,
+            min_m=self.p['scan_min_m'], max_m=self.p['scan_max_m'],
+            tf2d=tf2d, cam_x=self.p['scan_camera_x_m'],
+        )
+        with self.lock:
+            self.scan_pts = (now, bearings, dists)
+
+    def _build_dets(self, candidates, now: float):
+        scan_b, scan_d = None, None
+        if self.scan_pts is not None and (now - self.scan_pts[0]) <= self.p['unseen_s']:
+            _, scan_b, scan_d = self.scan_pts
+        dets = []
+        for c in candidates:
+            box = tuple(int(v) for v in c.bbox)
+            dist_m = match_box_lidar_dist(
+                box, self.p['fx_640'], self.p['cx_640'],
+                scan_b, scan_d,
+                margin_rad=self.p['scan_margin_rad'],
+                cluster_m=self.p['scan_cluster_m'],
+            )
+            if dist_m is not None:
+                est = box_dist(box[3], self.p['box_dist_k'], self.p['box_dist_c'])
+                if est is None or not (self.p['lidar_box_ratio_min'] * est <= dist_m
+                                       <= self.p['lidar_box_ratio_max'] * est):
+                    dist_m = None
+            dets.append(Det(box, float(c.confidence), dist_m))
+        return dets
 
     def on_raw_image(self, m: CompressedImage):
         """평소에는 압축 바이트 참조만 가볍게 보관하고, CAPTURE 5장 촬영 순간에만 디코딩한다."""
@@ -214,30 +336,36 @@ class GaiterFollowerNode(Node):
     def on_bands(self, msg: BandCandidateArray):
         now = time.monotonic()
         shots_msg = None
+        scan_on = False
         with self.lock:
             if (self.stopping or not self.f.active or self.goal is None
                     or self.goal.is_cancel_requested):
                 return
             t_frame, raw_msg = self._find_raw_frame(msg.header.stamp, now)
-            dets = [Det(tuple(int(v) for v in c.bbox), float(c.confidence)) for c in msg.candidates]
+            dets = self._build_dets(msg.candidates, now)
             out = self.f.on_frame(now, dets, self.p['fx_640'], self.p['cx_640'], t_frame)
+            scan_on = self.f.wants_scan
             if out.rois is not None and raw_msg is not None:
                 shot = self._make_shot(raw_msg, out.rois)
                 if shot is not None:
                     self.shots = ([] if out.first else self.shots) + [shot]
             if out.last and len(self.shots) >= self.p['shot_count']:
                 shots_msg = self._make_shots()
+        self._set_scan(scan_on)
         self._sync_detector()
         if shots_msg is not None:
             self.shot_pub.publish(shots_msg)
 
     def on_result(self, m: ArucoResult):
         changed = False
+        scan_on = False
         with self.lock:
-            if self.f.active and m.mission_id == self.mission_id:
+            if self.f.active and m.mission_id == self.shot_mission_id:
                 changed = self.f.on_result(time.monotonic(), m.shot_set, m.status, list(m.read_ids))
+                scan_on = self.f.wants_scan
         self.get_logger().info(f'판독 결과 set={m.shot_set} status={m.status} ids={list(m.read_ids)}')
         if changed:
+            self._set_scan(scan_on)
             self._sync_detector()
 
     # ------------------------------------------------ 원본 해상도 무손실 크롭 촬영 메시지 생성
@@ -264,7 +392,7 @@ class GaiterFollowerNode(Node):
 
     def _make_shots(self) -> ArucoShotArray:
         m = ArucoShotArray(
-            mission_id=self.mission_id,
+            mission_id=self.shot_mission_id,
             shot_set=self.f.person.shot_set,
             target_marker_id=self.f.marker_id,
             rejected_marker_ids=list(self.f.rejected_ids),
@@ -284,6 +412,7 @@ class GaiterFollowerNode(Node):
         if self.raw_sub is not None:
             self.destroy_subscription(self.raw_sub)
             self.raw_sub = None
+        self._set_scan(False)
 
 
 def main():
