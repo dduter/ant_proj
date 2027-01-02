@@ -139,6 +139,7 @@ class GaiterFollowerNode(Node):
                 return
             now = time.monotonic()
             with self.lock:
+                self.f.scan = self.scan_pts     # 사람 주위를 돌 때(ORBIT) 경로·정면 장애물 검사용
                 v, w = self.f.tick(now, self._pose(now))
                 active, odom_on, scan_on, reason = (
                     self.f.active, self.f.wants_odom, self.f.wants_scan, self.f.reason

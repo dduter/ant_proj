@@ -87,6 +87,20 @@ FOLLOW_DEFAULTS = dict(
     scan_max_s=30.0,            # 한 바퀴 둘러보기의 최대 시간 (초)
     odom_wait_s=2.0,            # 도는 중 방향 정보가 끊기면 멈춰서 기다리는 최대 시간 (초)
     capture_max_s=3.0,          # 3초 안에 사진 5장을 다 못 찍으면 다시 찍는다
+    # 각반은 보이는데 두 번 찍어도 마커가 없을 때(NOT_FOUND) 사람 주위를 돌아 다른 면에서 다시 찍는다
+    orbit_enabled=True,         # False 면 예전처럼 바로 탈락
+    orbit_stages_rad=[math.pi / 2, math.pi],  # 먼저 90° 돌아 찍고, 없으면 180° 까지 돌아 찍는다
+    orbit_vel=0.12,             # 사람 주위를 도는 전진 속도 (m/s)
+    orbit_min_r_m=0.9,          # 도는 반지름 하한 (m). 정지했을 때 라이다 거리를 이 범위로 자른다
+    orbit_max_r_m=1.4,          # 도는 반지름 상한 (m)
+    orbit_radial_gain=1.5,      # 반지름이 벗어난 만큼(m) 안·밖으로 방향을 트는 비율 (rad/m, 최대 ±0.6 rad)
+    orbit_turn_first_rad=0.35,  # 가야 할 방향과 이보다 많이 어긋나면 전진하지 않고 제자리에서 먼저 돈다 (rad)
+    orbit_path_clear_m=0.35,    # 돌 경로(원호)에서 라이다 점까지 이보다 가까우면 그쪽으로는 돌지 않는다 (m)
+    orbit_person_m=0.45,        # 경로 검사에서 빼는 사람 다리 주변 반경 (m)
+    orbit_clear_m=0.35,         # 도는 중 정면 ±orbit_front_rad 안에 이보다 가까운 점이 생기면 즉시 멈추고 탈락 (m, 로봇 중심 기준)
+    orbit_front_rad=0.52,       # 도는 중 장애물을 보는 정면 폭 (±30°)
+    orbit_plan_wait_s=1.5,      # 돌 방향을 정할 라이다를 기다리는 최대 시간 (초). 없으면 돌지 않는다
+    orbit_max_s=45.0,           # 한 단계(90°) 도는 최대 시간 (초)
 )
 
 # 3-1 검출 노드 및 카메라·인코딩 기본 파라미터 (실제 구동 시 config/params.yaml 이 덮어쓴다)

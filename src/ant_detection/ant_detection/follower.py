@@ -4,6 +4,8 @@
 기본 흐름 (odom 있음):
   SELECT -> SURVEY(제자리 360°, 30°씩 멈춰 보며 사람 바닥 좌표 기록) -> SEEK(가장 가까운 사람 방향으로 돌고 ±30° 확인)
   -> FOLLOW -> STOP -> CAPTURE -> WAIT_RESULT -> (다른 번호면) 현재 위치에서 가장 가까운 남은 사람으로 SEEK ...
+각반은 보이는데 두 번 찍어도 마커가 없으면(NOT_FOUND) 사람 주위를 90° 돌아 다시 찍고(두 번), 그래도 없으면 180° 까지 돈다
+  (ORBIT -> SEEK -> FOLLOW -> STOP -> CAPTURE). 라이다로 길이 막혔으면 돌지 않고 탈락시킨다.
 odom 이 없으면 예전 방향 기준 방식(SELECT/SCAN, 탈락 방향 ±15°)으로 동작한다.
 """
 from collections import deque
@@ -16,9 +18,9 @@ from .defaults import FOLLOW_DEFAULTS, SIZE
 from .geometry import area, bearing, box_dist, center, clip_box, iou, make_roi, wrap
 
 # 상태 정의 (SURVEY·SEEK 는 odom 기반 거리순 방문, SCAN 은 odom 없을 때의 예전 한 바퀴 탐색)
-IDLE, SELECT, SURVEY, SEEK, SCAN, FOLLOW, LOST_WAIT, LOST_SEARCH, STOP, CAPTURE, WAIT_RESULT, DONE = (
+IDLE, SELECT, SURVEY, SEEK, SCAN, FOLLOW, LOST_WAIT, LOST_SEARCH, STOP, CAPTURE, WAIT_RESULT, DONE, ORBIT = (
     'IDLE', 'SELECT', 'SURVEY', 'SEEK', 'SCAN', 'FOLLOW', 'LOST_WAIT', 'LOST_SEARCH', 'STOP', 'CAPTURE',
-    'WAIT_RESULT', 'DONE')
+    'WAIT_RESULT', 'DONE', 'ORBIT')
 
 # 액션 종료 사유 (빈 문자열은 카메라 고장·예외·노드 종료에 따른 ABORTED)
 ARRIVED, WRONG_MARKER, NO_MARKER, MARKER_LOST, CANCELED = (
@@ -114,6 +116,21 @@ class Seek:
     t_hold: float = None
 
 
+@dataclass
+class Orbit:
+    """마커가 안 보이는 사람 주위를 반지름 r 로 돌아 반대쪽에서 다시 찍기 위한 진행 상태 (odom 바닥 좌표)."""
+    cx: float                  # 사람(각반) 바닥 좌표
+    cy: float
+    r: float                   # 도는 반지름 (m): 정지했을 때의 라이다 거리
+    stages: list               # 차례로 멈춰 찍을 누적 회전각 (rad), 기본 [90°, 180°]
+    t0: float                  # 이번 단계 시작 시각
+    direction: int = 0         # +1 = 사람 기준 반시계, -1 = 시계, 0 = 아직 안 정함
+    i: int = 0                 # 지금 가는 단계
+    done: float = 0.0          # 사람 기준 누적 회전각 (rad)
+    phi: float = None          # 직전 틱의 사람 -> 로봇 방향 (rad)
+    checked: bool = False      # 이번 단계 경로(지금 자리 -> 이번 단계 자리)를 라이다로 확인했는지
+
+
 class Follower:
     """추종·정지·촬영 판단기. 외부 노드는 start / on_frame / on_result / tick 만 호출한다."""
 
@@ -128,7 +145,8 @@ class Follower:
         self.heading, self._cmd, self._t_tick = 0.0, (0.0, 0.0), now
         self._yaw, self._yaw_t, self.t_frame = None, None, None
         self.fx, self.cx = 1.0, 0.0
-        self.person, self.rot, self.sv, self.seek = None, None, None, None
+        self.person, self.rot, self.sv, self.seek, self.orb = None, None, None, None, None
+        self.scan = None                       # 노드가 넣어 주는 최근 라이다 (시각, 방위각들, 거리들), 로봇 기준
         self.t_call, self.legacy = now, not self.p['survey_enabled']
         self.poses = deque(maxlen=40)          # 최근 2초 odom (t, x, y, yaw): 영상 시각의 로봇 자세 조회용
         self.spots, self.surveys = [], 0
@@ -148,6 +166,7 @@ class Follower:
 
     def finish(self, now, reason, why=''):
         self.reason = reason
+        self.orb = None
         if self.active:
             self._remember(now, reason)
         self._go(DONE, now, why or reason)
@@ -211,6 +230,8 @@ class Follower:
             d = self._seek_match(dets, t_frame)
             if d is not None:
                 self._follow_new(now, d, t_frame, self.seek.spot)
+                if self.orb is not None:
+                    self.person.shot_set = 3 + 2 * self.orb.i  # 90° 자리 = 3(재촬영 4), 180° 자리 = 5(재촬영 6)
         elif self.state == FOLLOW:
             d = self._match(dets, self.person.box)
             if d is not None:
@@ -258,11 +279,20 @@ class Follower:
         return True
 
     def _not_found(self, now, why):
-        if self.person.shot_set == 1:
-            self.person.shot_set = 2
+        q = self.person
+        if q.shot_set == 1:
+            q.shot_set = 2
             self._begin_capture(now, why + ', retake')
+        elif q.shot_set == 2:
+            if not self._start_orbit(now, why + ' twice'):
+                self._reject(now, why + ' twice')
+        elif self.orb is not None and (q.shot_set - 3) % 2 == 0:
+            q.shot_set += 1                    # 돈 자리에서도 처음처럼 한 번 더 찍는다
+            self._begin_capture(now, why + ', retake')
+        elif self.orb is not None and self.orb.i + 1 < len(self.orb.stages):
+            self._orbit_next(now, why)
         else:
-            self._reject(now, why + ' twice')
+            self._reject(now, why + ' after orbit')
 
     # ------------------------------------------------ 20 Hz 주기 점검 및 속도 산출
     def tick(self, now, pose=None):
@@ -300,6 +330,8 @@ class Follower:
             w = self._survey_tick(now, turned, yaw is not None)
         elif self.state == SEEK:
             w = self._seek_tick(now)
+        elif self.state == ORBIT:
+            v, w = self._orbit_tick(now)
         elif self.state == SCAN:
             w, over = self._rotate(now, turned, yaw is not None)
             if over:
@@ -558,6 +590,7 @@ class Follower:
     # ------------------------------------------------ 탈락, 다음 사람, 종료
     def _reject(self, now, why, count=True):
         q = self.person
+        self.orb = None
         self.rejected_dirs.append(wrap(q.heading_at_seen + q.bearing))
         self.rejected_dists = [None] * len(self.rejected_dists) + [q.last_dist]
         if q.xy is not None:
@@ -752,8 +785,107 @@ class Follower:
         return best[1] if best else None
 
     def _seek_failed(self, now):
+        if self.orb is not None:               # 돌고 난 자리에서 그 사람을 다시 못 찾으면 그 사람은 탈락
+            self._reject(now, 'not found after orbit')
+            return
         self.seek.spot.state = 'missed'
         if self.surveys < self.p['survey_max']:
             self._start_survey(now, 'seek failed, survey again')
         else:
             self._next_target(now, 'seek failed')
+
+    # ------------------------------------------------ ORBIT: 마커가 안 보이는 사람 주위를 90° -> 180° 돌아 다시 찍기
+    def _start_orbit(self, now, why):
+        """돌 수 있으면 ORBIT 로 들어가고 True. 설정이 꺼졌거나 odom·사람 좌표가 없으면 False (바로 탈락)."""
+        q = self.person
+        pose = self._pose_now(now)
+        if not self.p['orbit_enabled'] or self.legacy or pose is None or q.xy is None or not self.p['orbit_stages_rad']:
+            return False
+        cx, cy = q.xy
+        r = q.last_dist if q.last_dist is not None else math.hypot(cx - pose[0], cy - pose[1])
+        r = min(max(r, self.p['orbit_min_r_m']), self.p['orbit_max_r_m'])
+        self.orb = Orbit(cx, cy, r, sorted(float(a) for a in self.p['orbit_stages_rad']), now)
+        self._go(ORBIT, now, f'{why}, plan r={r:.2f} m')
+        return True
+
+    def _orbit_next(self, now, why):
+        o = self.orb
+        if self.person.xy is not None:         # 돌고 나서 다시 잰 사람 좌표로 중심을 고친다
+            o.cx, o.cy = self.person.xy
+        o.i, o.t0, o.phi, o.checked = o.i + 1, now, None, False
+        self._go(ORBIT, now, f'{why}, next {math.degrees(o.stages[o.i]):.0f} deg')
+
+    def _orbit_abort(self, now, why):
+        self._reject(now, 'NOT_FOUND, no orbit: ' + why)
+        return 0.0, 0.0
+
+    def _scan_pts(self, now):
+        """최근 라이다 점들 [(방위각, 거리)] (로봇 기준). 오래됐으면 None."""
+        sc = self.scan
+        if sc is None or now - sc[0] > self.p['unseen_s']:
+            return None
+        return list(zip(sc[1], sc[2]))
+
+    def _arc_gap(self, pose, pts, direction):
+        """지금 자리에서 이번 단계 자리까지의 원호 경로와 라이다 점 사이의 최소 거리 (m). 사람 다리 주변 점은 뺀다.
+        단계마다 따로 본다: 90° 까지만 비어 있으면 90° 는 돌아서 찍고, 180° 로 가기 전에 남은 길을 다시 본다."""
+        o, (x, y, yaw) = self.orb, pose
+        phi0 = math.atan2(y - o.cy, x - o.cx)
+        world = [(x + d * math.cos(yaw + b), y + d * math.sin(yaw + b)) for b, d in pts]
+        world = [p for p in world if math.hypot(p[0] - o.cx, p[1] - o.cy) > self.p['orbit_person_m']]
+        end, step, gap = o.stages[o.i] - o.done, math.radians(10), math.inf
+        a = step
+        while a <= end + 1e-6:
+            ax = o.cx + o.r * math.cos(phi0 + direction * a)
+            ay = o.cy + o.r * math.sin(phi0 + direction * a)
+            for px, py in world:
+                gap = min(gap, math.hypot(px - ax, py - ay))
+            a += step
+        return gap
+
+    def _orbit_tick(self, now):
+        o = self.orb
+        pose = self._pose_now(now)
+        if pose is None:
+            if now - (self._yaw_t or o.t0) > self.p['odom_wait_s']:
+                return self._orbit_abort(now, 'odom lost')
+            return 0.0, 0.0
+        if now - o.t0 > self.p['orbit_max_s']:
+            return self._orbit_abort(now, 'time over')
+        pts = self._scan_pts(now)
+        if not o.checked:                      # 이번 단계 길 확인. 첫 단계면 라이다로 더 비어 있는 쪽을 고른다
+            if pts is None:
+                if now - o.t0 > self.p['orbit_plan_wait_s']:
+                    return self._orbit_abort(now, 'no lidar')
+                return 0.0, 0.0
+            dirs = (1, -1) if o.direction == 0 else (o.direction,)
+            gaps = {d: self._arc_gap(pose, pts, d) for d in dirs}
+            best = max(dirs, key=lambda d: gaps[d])
+            deg = math.degrees(o.stages[o.i])
+            if gaps[best] < self.p['orbit_path_clear_m']:
+                return self._orbit_abort(now, f'path to {deg:.0f} deg blocked (gap {min(gaps[best], 9.99):.2f} m)')
+            o.direction, o.checked = best, True
+            self.log.append((now, ORBIT, ORBIT, f'to {deg:.0f} deg, direction {"+" if best > 0 else "-"}, '
+                                                f'gap {min(gaps[best], 9.99):.2f} m'))
+        x, y, yaw = pose
+        phi, rr = math.atan2(y - o.cy, x - o.cx), math.hypot(x - o.cx, y - o.cy)
+        if o.phi is not None:
+            o.done += o.direction * wrap(phi - o.phi)
+        o.phi = phi
+        if o.done >= o.stages[o.i] - self.p['seek_tol_rad'] / 2:
+            th, sr = math.atan2(o.cy - y, o.cx - x), self.p['seek_rad']
+            self.seek = Seek(Spot([(o.cx, o.cy, True)]), [th, th + sr, th - sr], now)
+            self._go(SEEK, now, f'orbit {math.degrees(o.done):.0f} deg done')
+            return 0.0, 0.0
+        corr = min(max(self.p['orbit_radial_gain'] * (rr - o.r), -0.6), 0.6)
+        err = wrap(phi + o.direction * (math.pi / 2 + corr) - yaw)
+        if abs(err) > self.p['orbit_turn_first_rad']:     # 먼저 제자리에서 돌아 원의 접선 방향을 본다
+            w = self.p['turn_gain'] * err
+            return 0.0, math.copysign(min(self.p['scan_ang_vel'], max(0.15, abs(w))), w)
+        if pts is None:                        # 라이다가 끊기면 전진하지 않는다
+            return 0.0, 0.0
+        half = self.p['orbit_front_rad']
+        if any(abs(b) <= half and d < self.p['orbit_clear_m'] for b, d in pts):
+            return self._orbit_abort(now, 'obstacle ahead')
+        v = self.p['orbit_vel']
+        return v, o.direction * v / o.r + self.p['turn_gain'] * err
